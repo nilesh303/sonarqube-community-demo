@@ -1,0 +1,78 @@
+name: Start SonarQube Community
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  start-sonarqube:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check runner resources
+        run: |
+          free -h
+          df -h
+          docker --version
+
+      - name: Configure Linux for SonarQube
+        run: |
+          sudo sysctl -w vm.max_map_count=524288
+          sudo sysctl -w fs.file-max=131072
+
+          sysctl vm.max_map_count
+          sysctl fs.file-max
+
+      - name: Pull latest SonarQube Community image
+        run: |
+          docker pull sonarqube:community
+
+      - name: Start SonarQube
+        run: |
+          docker run -d \
+            --name sonarqube \
+            --ulimit nofile=131072:131072 \
+            --ulimit nproc=8192:8192 \
+            -p 127.0.0.1:9000:9000 \
+            sonarqube:community
+
+      - name: Wait for SonarQube to become operational
+        run: |
+          echo "Waiting for SonarQube..."
+
+          for i in {1..90}; do
+            STATUS=$(curl -fsS \
+              http://localhost:9000/api/system/status \
+              2>/dev/null || true)
+
+            echo "Attempt $i: $STATUS"
+
+            if echo "$STATUS" | grep -q '"status":"UP"'; then
+              echo "SonarQube is operational!"
+              exit 0
+            fi
+
+            sleep 10
+          done
+
+          echo "SonarQube failed to start."
+          docker logs --tail 150 sonarqube
+          exit 1
+
+      - name: Verify SonarQube version
+        run: |
+          echo "SonarQube version:"
+          curl --fail --silent --show-error \
+            http://localhost:9000/api/server/version
+
+          echo
+          echo "Container details:"
+          docker ps --filter name=sonarqube
+
+      - name: Show logs if workflow fails
+        if: failure()
+        run: |
+          docker logs --tail 200 sonarqube || true
