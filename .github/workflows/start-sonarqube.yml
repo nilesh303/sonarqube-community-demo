@@ -8,20 +8,34 @@ permissions:
 
 jobs:
   sonarqube-scan:
+    name: Run SonarQube Analysis
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
+
+      # --------------------------------------------------
+      # 1. Checkout repository
+      # --------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Configure Linux
+      # --------------------------------------------------
+      # 2. Configure Linux
+      # --------------------------------------------------
+      - name: Configure Linux for SonarQube
         run: |
           sudo sysctl -w vm.max_map_count=524288
           sudo sysctl -w fs.file-max=131072
 
+          sysctl vm.max_map_count
+          sysctl fs.file-max
+
+      # --------------------------------------------------
+      # 3. Start SonarQube
+      # --------------------------------------------------
       - name: Start SonarQube Community
         run: |
           docker pull sonarqube:community
@@ -33,12 +47,14 @@ jobs:
             -p 127.0.0.1:9000:9000 \
             sonarqube:community
 
+      # --------------------------------------------------
+      # 4. Wait until SonarQube is operational
+      # --------------------------------------------------
       - name: Wait for SonarQube
         run: |
           for i in {1..90}; do
-            STATUS=$(curl -fsS \
-              http://localhost:9000/api/system/status \
-              2>/dev/null || true)
+
+            STATUS=$(curl -fsS http://localhost:9000/api/system/status 2>/dev/null || true)
 
             echo "Attempt $i: $STATUS"
 
@@ -50,15 +66,22 @@ jobs:
             sleep 10
           done
 
+          echo "SonarQube failed to start"
           docker logs --tail 150 sonarqube
           exit 1
 
-      - name: Display SonarQube version
+      # --------------------------------------------------
+      # 5. Verify SonarQube version
+      # --------------------------------------------------
+      - name: Verify SonarQube version
         run: |
-          curl -fsS \
-            http://localhost:9000/api/server/version
+          echo "Installed SonarQube version:"
+          curl -fsS http://localhost:9000/api/server/version
           echo
 
+      # --------------------------------------------------
+      # 6. Create sample Java application
+      # --------------------------------------------------
       - name: Create sample Java application
         run: |
           mkdir -p src/main/java
@@ -68,7 +91,9 @@ jobs:
           public class Demo {
 
               public static void main(String[] args) {
+
                   String password = "admin123";
+
                   int unusedValue = 100;
 
                   System.out.println("Hello SonarQube");
@@ -82,15 +107,254 @@ jobs:
 
           echo "Sample Java application created"
 
+      # --------------------------------------------------
+      # 7. Compile Java application
+      # --------------------------------------------------
       - name: Compile Java application
         run: |
           javac -d target/classes src/main/java/Demo.java
 
-       - name: Create SonarQube project
+          echo "Java compilation successful"
+
+      # --------------------------------------------------
+      # 8. Create SonarQube project
+      # --------------------------------------------------
+      - name: Create SonarQube project
+        run: |
+          curl --fail --silent --show-error --user "admin:admin" --request POST --url "http://localhost:9000/api/projects/create" --data-urlencode "name=Java Demo" --data-urlencode "project=java-demo"
+
+          echo
+          echo "SonarQube project created"
+
+      # --------------------------------------------------
+      # 9. Generate temporary authentication token
+      # --------------------------------------------------
+      - name: Generate SonarQube token
+        run: |
+          RESPONSE=$(curl --fail --silent --show-error --user "admin:admin" --request POST --url "http://localhost:9000/api/user_tokens/generate" --data-urlencode "name=github-actions-demo")
+
+          TOKEN=$(echo "$RESPONSE" | jq -r '.token')
+
+          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
+            echo "Token generation failed"
+            exit 1
+          fi
+
+          echo "::add-mask::$TOKEN"
+          echo "SONAR_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+          echo "SonarQube token generated successfully"
+
+      # --------------------------------------------------
+      # 10. Run SonarScanner
+      # --------------------------------------------------
+      - name: Run SonarScanner
+        run: |
+          docker pull sonarsource/sonar-scanner-cli:latest
+
+          docker run --rm \
+            --network host \
+            --volume "$PWD:/usr/src" \
+            --workdir /usr/src \
+            --env SONAR_HOST_URL=http://localhost:9000 \
+            --env SONAR_TOKEN \
+            sonarsource/sonar-scanner-cli:latest \
+            -Dsonar.projectKey=java-demo \
+            -Dsonar.projectName=Java-Demo \
+            -Dsonar.sources=src/main/java \
+            -Dsonar.java.binaries=target/classes \
+            -Dsonar.sourceEncoding=UTF-8
+
+      # --------------------------------------------------
+      # 11. Wait for analysis completion
+      # --------------------------------------------------
+      - name: Wait for analysis processing
+        run: |
+          REPORT_FILE=".scannerwork/report-task.txt"
+
+          if [ ! -f "$REPORT_FILE" ]; then
+            echo "Scanner report-task.txt not found"
+            exit 1
+          fi
+
+          TASK_ID=$(grep '^ceTaskId=' "$REPORT_FILE" | cut -d= -f2)
+
+          if [ -z "$TASK_ID" ]; then
+            echo "Analysis task ID missing"
+            exit 1
+          fi
+
+          echo "Waiting for analysis task: $TASK_ID"
+
+          for i in {1..60}; do
+
+            RESPONSE=$(curl --fail --silent --show-error --header "Authorization: Bearer $SONAR_TOKEN" --get "http://localhost:9000/api/ce/task" --data-urlencode "id=$TASK_ID")
+
+            STATUS=$(echo "$RESPONSE" | jq -r '.task.status')
+
+            echo "Analysis status: $STATUS"
+
+            if [ "$STATUS" = "SUCCESS" ]; then
+              echo "SonarQube analysis completed successfully"
+              exit 0
+            fi
+
+            if [ "$STATUS" = "FAILED" ] || [ "$STATUS" = "CANCELED" ]; then
+              echo "SonarQube analysis failed"
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          echo "Analysis processing timed out"
+          exit 1
+
+      # --------------------------------------------------
+      # 12. Export detected issues
+      # --------------------------------------------------
+      - name: Export SonarQube issues
+        run: |
+          mkdir -p sonar-results
+
+          python3 - <<'PY'
+          import os
+          import json
+          import csv
+          import urllib.request
+          import urllib.parse
+
+          base_url = "http://localhost:9000"
+          token = os.environ["SONAR_TOKEN"]
+
+          def api_get(path, params):
+              query = urllib.parse.urlencode(params)
+
+              request = urllib.request.Request(
+                  base_url + path + "?" + query,
+                  headers={
+                      "Authorization": "Bearer " + token
+                  }
+              )
+
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return json.load(response)
+
+          issues = []
+          page = 1
+          page_size = 100
+
+          while True:
+
+              response = api_get(
+                  "/api/issues/search",
+                  {
+                      "componentKeys": "java-demo",
+                      "ps": page_size,
+                      "p": page
+                  }
+              )
+
+              batch = response.get("issues", [])
+              issues.extend(batch)
+
+              total = response.get("paging", {}).get(
+                  "total",
+                  response.get("total", 0)
+              )
+
+              if not batch or page * page_size >= total:
+                  break
+
+              page += 1
+
+          with open("sonar-results/issues.json", "w") as file:
+              json.dump(issues, file, indent=2)
+
+          fields = [
+              "rule",
+              "file",
+              "line",
+              "severity",
+              "type",
+              "status",
+              "message",
+              "impacts"
+          ]
+
+          with open(
+              "sonar-results/issues.csv",
+              "w",
+              newline=""
+          ) as file:
+
+              writer = csv.DictWriter(
+                  file,
+                  fieldnames=fields
+              )
+
+              writer.writeheader()
+
+              for issue in issues:
+
+                  component = issue.get("component", "")
+
+                  file_path = component.split(":", 1)[-1]
+
+                  writer.writerow({
+                      "rule": issue.get("rule", ""),
+                      "file": file_path,
+                      "line": issue.get("line", ""),
+                      "severity": issue.get("severity", ""),
+                      "type": issue.get("type", ""),
+                      "status": issue.get("status", ""),
+                      "message": issue.get("message", ""),
+                      "impacts": json.dumps(
+                          issue.get("impacts", [])
+                      )
+                  })
+
+          print(f"Total issues exported: {len(issues)}")
+          PY
+
+      # --------------------------------------------------
+      # 13. Export SonarQube metrics
+      # --------------------------------------------------
+      - name: Export SonarQube metrics
         run: |
           curl --fail --silent --show-error \
-            --user "admin:admin" \
-            --request POST \
-            --url "http://localhost:9000/api/projects/create" \
-            --data-urlencode "name=Java Demo" \
-            --data-urlencode "project=java-demo"
+            --header "Authorization: Bearer $SONAR_TOKEN" \
+            --get "http://localhost:9000/api/measures/component" \
+            --data-urlencode "component=java-demo" \
+            --data-urlencode "metricKeys=bugs,vulnerabilities,code_smells,ncloc,complexity" \
+            --output sonar-results/metrics.json
+
+          echo "SonarQube metrics exported"
+
+          python3 -m json.tool sonar-results/metrics.json
+
+      # --------------------------------------------------
+      # 14. Upload downloadable reports
+      # --------------------------------------------------
+      - name: Upload SonarQube analysis results
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonarqube-analysis-results
+          path: sonar-results/
+          retention-days: 7
+
+      # --------------------------------------------------
+      # 15. Print logs if anything fails
+      # --------------------------------------------------
+      - name: Show SonarQube logs on failure
+        if: failure()
+        run: |
+          docker logs --tail 200 sonarqube || true
+
+      # --------------------------------------------------
+      # 16. Stop SonarQube
+      # --------------------------------------------------
+      - name: Stop SonarQube
+        if: always()
+        run: |
+          docker stop sonarqube 2>/dev/null || true
