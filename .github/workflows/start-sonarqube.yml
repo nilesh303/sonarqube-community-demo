@@ -1,4 +1,4 @@
-name: Start SonarQube Community
+name: SonarQube Community Java Scan
 
 on:
   workflow_dispatch:
@@ -7,28 +7,25 @@ permissions:
   contents: read
 
 jobs:
-  start-sonarqube:
+  sonarqube-scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
-      - name: Check runner resources
-        run: |
-          free -h
-          df -h
-          docker --version
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Configure Linux for SonarQube
+      - name: Configure Linux
         run: |
           sudo sysctl -w vm.max_map_count=524288
           sudo sysctl -w fs.file-max=131072
 
-      - name: Pull latest SonarQube Community image
+      - name: Start SonarQube Community
         run: |
           docker pull sonarqube:community
 
-      - name: Start SonarQube
-        run: |
           docker run -d \
             --name sonarqube \
             --ulimit nofile=131072:131072 \
@@ -46,7 +43,7 @@ jobs:
             echo "Attempt $i: $STATUS"
 
             if echo "$STATUS" | grep -q '"status":"UP"'; then
-              echo "SonarQube is operational!"
+              echo "SonarQube is operational"
               exit 0
             fi
 
@@ -56,131 +53,41 @@ jobs:
           docker logs --tail 150 sonarqube
           exit 1
 
-      - name: Verify SonarQube version
+      - name: Display SonarQube version
         run: |
-          curl -fsS http://localhost:9000/api/server/version
+          curl -fsS \
+            http://localhost:9000/api/server/version
           echo
 
-      - name: Install ngrok
+      - name: Create sample Java application
         run: |
-          curl -fsSL \
-            https://bin.ngrok.com/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz \
-            -o /tmp/ngrok.tgz
+          mkdir -p src/main/java
+          mkdir -p target/classes
 
-          sudo tar -xzf /tmp/ngrok.tgz -C /usr/local/bin
+          cat > src/main/java/Demo.java <<'EOF'
+          public class Demo {
 
-          ngrok version
+              public static void main(String[] args) {
+                  String password = "admin123";
+                  int unusedValue = 100;
 
-      - name: Start authenticated HTTPS tunnel
-        env:
-          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
-          TUNNEL_PASSWORD: ${{ secrets.SONAR_TUNNEL_PASSWORD }}
+                  System.out.println("Hello SonarQube");
+
+                  if (true) {
+                      System.out.println(password);
+                  }
+              }
+          }
+          EOF
+
+          echo "Sample Java application created"
+
+      - name: Compile Java application
         run: |
-          set -euo pipefail
+          javac -d target/classes src/main/java/Demo.java
 
-          if [ -z "$NGROK_AUTHTOKEN" ] || [ -z "$TUNNEL_PASSWORD" ]; then
-            echo "Required GitHub secrets are missing."
-            exit 1
-          fi
-
-          if [ ${#TUNNEL_PASSWORD} -lt 16 ]; then
-            echo "Tunnel password must contain at least 16 characters."
-            exit 1
-          fi
-
-          # Create an authentication policy without printing credentials.
-          jq -n \
-            --arg credential "demo:$TUNNEL_PASSWORD" \
-            '{
-              on_http_request: [
-                {
-                  actions: [
-                    {
-                      type: "basic-auth",
-                      config: {
-                        credentials: [$credential]
-                      }
-                    }
-                  ]
-                }
-              ]
-            }' > /tmp/ngrok-policy.json
-
-          chmod 600 /tmp/ngrok-policy.json
-
-          ngrok http 9000 \
-            --traffic-policy-file /tmp/ngrok-policy.json \
-            --log stdout \
-            > /tmp/ngrok.log 2>&1 &
-
-          echo $! > /tmp/ngrok.pid
-
-          echo "Waiting for authenticated tunnel..."
-
-          for i in {1..30}; do
-            URL=$(curl -fsS \
-              http://127.0.0.1:4040/api/tunnels \
-              2>/dev/null | jq -r \
-              '[.tunnels[]?.public_url |
-                select(startswith("https://"))][0] // empty' \
-              || true)
-
-            if [ -n "$URL" ]; then
-              echo "=================================="
-              echo "SonarQube browser URL:"
-              echo "$URL"
-              echo "Tunnel username: demo"
-              echo "Tunnel password: GitHub secret"
-              echo "=================================="
-
-              exit 0
-            fi
-
-            if ! kill -0 "$(cat /tmp/ngrok.pid)" 2>/dev/null; then
-              echo "ngrok stopped unexpectedly."
-              sed -E \
-                's/[A-Za-z0-9_-]{30,}/[REDACTED]/g' \
-                /tmp/ngrok.log | tail -30
-              exit 1
-            fi
-
-            sleep 2
-          done
-
-          echo "Tunnel did not become ready."
-          exit 1
-
-      - name: Keep SonarQube available for 15 minutes
+      - name: Create SonarQube project
         run: |
-          echo "SonarQube will remain available for 15 minutes."
-
-          for i in {1..15}; do
-            if ! docker inspect \
-              -f '{{.State.Running}}' sonarqube \
-              | grep -q true; then
-              echo "SonarQube container stopped."
-              exit 1
-            fi
-
-            if ! kill -0 "$(cat /tmp/ngrok.pid)" 2>/dev/null; then
-              echo "ngrok tunnel stopped."
-              exit 1
-            fi
-
-            echo "Minute $i of 15"
-            sleep 60
-          done
-
-      - name: Stop temporary services
-        if: always()
-        run: |
-          if [ -f /tmp/ngrok.pid ]; then
-            kill "$(cat /tmp/ngrok.pid)" 2>/dev/null || true
-          fi
-
-          docker stop sonarqube 2>/dev/null || true
-
-      - name: Show SonarQube logs if workflow fails
-        if: failure()
-        run: |
-          docker logs --tail 100 sonarqube || true
+          curl --fail --silent --show-error \
+            -u admin:admin \
+            -X 
