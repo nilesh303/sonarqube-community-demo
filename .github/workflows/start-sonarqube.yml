@@ -86,8 +86,11 @@ jobs:
         run: |
           javac -d target/classes src/main/java/Demo.java
 
-      - name: Create SonarQube project
+       - name: Create SonarQube project
         run: |
           curl --fail --silent --show-error \
-            -u admin:admin \
-            -X 
+            --user "admin:admin" \
+            --request POST \
+            --url "http://localhost:9000/api/projects/create" \
+            --data-urlencode "name=Java Demo" \
+            --data-urlencode "project=java-demo"
